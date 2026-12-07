@@ -71,3 +71,6 @@ class EngineStats(_DictCompatMixin):
     writes: int
     hit_ratio_percent: float
     stored_documents: int
+    pq_enabled: bool = False
+    pq_scheme: str | None = None
+    pq_strict: bool = False

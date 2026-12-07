@@ -29,6 +29,11 @@ This package implements defense-in-depth authenticated encryption and key isolat
   - Cloud snapshots use constant-memory framed AEAD streaming (`ENCSNAP1:CHK1:`) with sequence-number and finality AAD binding against chunk reordering and truncation.
 - **Decompression & Path Traversal Protections**:
   - Bounded Zstandard and Zlib decompression (`MAX_DECOMPRESSED_SIZE_MB`, default 256 MiB) mitigates decompression bombs, and strict `Path.is_relative_to` checks block path traversal.
+- **Post-Quantum Hybrid KEM Envelope Encryption (`DEKWPQ1:` & `ENCSNAP2:PQ1:`)**:
+  - Combines NIST **FIPS 203 ML-KEM** (`ML-KEM-1024` / `ML-KEM-768`) with classical **X25519** using an **HKDF-SHA-512** combiner (`HYBRID-X25519-ML-KEM-1024` default, NIST Level 5 / CNSA 2.0 alignment plus classical defense-in-depth).
+  - Wraps 256-bit vault DEKs in `vault_key_slots` under `DEKWPQ1:` envelopes (`wrap_dek_pq` / `unwrap_dek_pq`) bound to `slot_id`, scheme, and KEM ciphertext hash, enabling public-key-only slot additions and O(1) PQ KEK rotation.
+  - Supports **encrypt-only** streaming cloud backups (`ENCSNAP2:PQ1:`) where backup producers only hold `PQPublicKey` and only holders of `PQPrivateKey` can restore.
+  - Opt-in **`pq_strict=True`** mode enforces PQ key unlock and 256-bit AEAD (`AES-256-GCM` / `ChaCha20-Poly1305`), blocking 128-bit Fernet and symmetric-only unlock paths.
 
 ## 🚨 Reporting a Vulnerability
 

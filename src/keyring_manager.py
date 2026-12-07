@@ -99,6 +99,12 @@ class KeyManager:
 
     SERVICE_NAME = "encrypted-sqlite-system"
     DEFAULT_USERNAME = "master_key"
+    DEFAULT_PQ_USERNAME = "pq_master_key"
+
+    @staticmethod
+    def _safe_file_id(username: str) -> str:
+        """Sanitize account/username identifiers for cross-platform key filenames (e.g. Windows ':')."""
+        return username.replace(":", "_").replace("/", "_").replace("\\", "_")
 
     @classmethod
     def get_backend_name(cls) -> str:
@@ -126,7 +132,7 @@ class KeyManager:
         if _IS_WINDOWS:
             target_dir = storage_dir or (Path(__file__).parent.parent / "data")
             target_dir.mkdir(parents=True, exist_ok=True)
-            key_file = target_dir / f".{username}.dpapi"
+            key_file = target_dir / f".{cls._safe_file_id(username)}.dpapi"
             encrypted = _dpapi_protect(key.encode("utf-8"))
             key_file.write_bytes(encrypted)
             return "windows_dpapi"
@@ -134,7 +140,7 @@ class KeyManager:
         # Unix / Fallback
         target_dir = storage_dir or (Path(__file__).parent.parent / "data")
         target_dir.mkdir(parents=True, exist_ok=True)
-        key_file = target_dir / f".{username}.key"
+        key_file = target_dir / f".{cls._safe_file_id(username)}.key"
         key_file.write_text(key, encoding="utf-8")
         try:
             os.chmod(key_file, 0o600)  # User read/write only
@@ -157,7 +163,7 @@ class KeyManager:
 
         if _IS_WINDOWS:
             target_dir = storage_dir or (Path(__file__).parent.parent / "data")
-            key_file = target_dir / f".{username}.dpapi"
+            key_file = target_dir / f".{cls._safe_file_id(username)}.dpapi"
             if key_file.exists():
                 try:
                     encrypted = key_file.read_bytes()
@@ -168,7 +174,7 @@ class KeyManager:
 
         # Check file fallback
         target_dir = storage_dir or (Path(__file__).parent.parent / "data")
-        key_file = target_dir / f".{username}.key"
+        key_file = target_dir / f".{cls._safe_file_id(username)}.key"
         if key_file.exists():
             try:
                 return key_file.read_text(encoding="utf-8").strip()
@@ -189,7 +195,8 @@ class KeyManager:
                 pass
 
         target_dir = storage_dir or (Path(__file__).parent.parent / "data")
-        dpapi_file = target_dir / f".{username}.dpapi"
+        safe_id = cls._safe_file_id(username)
+        dpapi_file = target_dir / f".{safe_id}.dpapi"
         if dpapi_file.exists():
             try:
                 dpapi_file.unlink()
@@ -197,7 +204,7 @@ class KeyManager:
             except Exception:
                 pass
 
-        key_file = target_dir / f".{username}.key"
+        key_file = target_dir / f".{safe_id}.key"
         if key_file.exists():
             try:
                 key_file.unlink()
@@ -206,3 +213,39 @@ class KeyManager:
                 pass
 
         return deleted
+
+    @classmethod
+    def save_pq_keypair(
+        cls,
+        private_key,
+        username: str = DEFAULT_PQ_USERNAME,
+        storage_dir: Optional[Path] = None,
+    ) -> str:
+        """Persist a PQPrivateKey securely in the OS keyring, Windows DPAPI, or 0600 file."""
+        from .pqc import PQPrivateKey
+
+        priv = PQPrivateKey.parse(private_key)
+        return cls.save_master_key(priv.to_string(), username=username, storage_dir=storage_dir)
+
+    @classmethod
+    def get_pq_keypair(
+        cls,
+        username: str = DEFAULT_PQ_USERNAME,
+        storage_dir: Optional[Path] = None,
+    ):
+        """Retrieve a persisted PQPrivateKey, or None if not stored."""
+        from .pqc import PQPrivateKey
+
+        stored = cls.get_master_key(username=username, storage_dir=storage_dir)
+        if not stored:
+            return None
+        return PQPrivateKey.from_string(stored)
+
+    @classmethod
+    def delete_pq_keypair(
+        cls,
+        username: str = DEFAULT_PQ_USERNAME,
+        storage_dir: Optional[Path] = None,
+    ) -> bool:
+        """Delete a persisted PQPrivateKey from all storage backends."""
+        return cls.delete_master_key(username=username, storage_dir=storage_dir)

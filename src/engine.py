@@ -30,7 +30,8 @@ from .bloom_filter import BloomFilter
 from .adapters import BaseL1Adapter, MemoryL1Adapter
 from .events import EventDispatcher
 from .keyring_manager import KeyManager
-from .envelope import EnvelopeKeyring, unwrap_dek
+from .envelope import EnvelopeKeyring, unwrap_dek, is_pq_wrapped
+from .pqc import DEFAULT_PQ_SCHEME, PQPrivateKey, PQPublicKey, generate_pq_keypair
 from .collection import Collection
 from .models import IntegrityReport, RotationReport, EngineStats
 from . import serializers
@@ -215,6 +216,9 @@ class EncryptedSQLite:
         l1_adapter: BaseL1Adapter | None = None,
         envelope_encryption: bool = True,
         slot_id: str | None = None,
+        pq_private_key: Any = None,
+        pq_strict: bool = False,
+        pq_scheme: str = DEFAULT_PQ_SCHEME,
     ):
         if db_path is None:
             env_db = os.getenv("ENCRYPTED_SQLITE_DB_PATH")
@@ -232,6 +236,18 @@ class EncryptedSQLite:
         self.envelope_enabled: bool = envelope_encryption
         self._active_slot_id: str = slot_id or EnvelopeKeyring.PRIMARY_SLOT
         self._passphrase_mode: bool = passphrase is not None
+        self.pq_strict: bool = pq_strict
+        self.pq_enabled: bool = False
+        self._pq_scheme: str | None = None
+        self._pq_private_key: PQPrivateKey | None = None
+
+        if self.pq_strict and self.algorithm == "AES-128-FERNET":
+            raise ValueError(
+                "AES-128-FERNET is prohibited when pq_strict=True (only 64-bit post-quantum security). "
+                "Use AES-256-GCM or CHACHA20-POLY1305."
+            )
+        if self.pq_strict and not envelope_encryption:
+            raise ValueError("pq_strict=True requires envelope_encryption=True.")
 
         self._indexed_fields: set[str] = (
             {str(f).strip() for f in indexed_fields if str(f).strip()} if indexed_fields else set()
@@ -251,7 +267,14 @@ class EncryptedSQLite:
 
         # Ensure SQLite tables (including vault_key_slots) exist before unlocking KEK/DEK
         self._ensure_tables()
-        self._unlock_vault_keys(key=key, passphrase=passphrase, slot_id=slot_id, envelope_encryption=envelope_encryption)
+        self._unlock_vault_keys(
+            key=key,
+            passphrase=passphrase,
+            slot_id=slot_id,
+            envelope_encryption=envelope_encryption,
+            pq_private_key=pq_private_key,
+            pq_scheme=pq_scheme,
+        )
         self.rebuild_bloom_filter()
         self._initialized = True
 
@@ -286,11 +309,48 @@ class EncryptedSQLite:
         passphrase: str | None = None,
         slot_id: str | None = None,
         envelope_encryption: bool = True,
+        pq_private_key: Any = None,
+        pq_scheme: str = DEFAULT_PQ_SCHEME,
     ):
         conn = self.get_connection()
         has_slots = EnvelopeKeyring.has_slots(conn)
         use_envelope = envelope_encryption or has_slots
         self.envelope_enabled = use_envelope
+
+        if pq_private_key is not None:
+            priv = PQPrivateKey.parse(pq_private_key)
+            dek, active_sid = EnvelopeKeyring.initialize_or_unlock_pq(conn, priv, slot_id=slot_id)
+            self._pq_private_key = priv
+            self._active_slot_id = active_sid
+            self._pq_scheme = priv.scheme
+            self.pq_enabled = True
+            self.envelope_enabled = True
+            self._set_raw_key(dek)
+            return
+
+        if self.pq_strict:
+            if key is not None or passphrase is not None:
+                raise ValueError(
+                    "pq_strict=True requires pq_private_key (or auto-managed KeyManager PQ keypair); "
+                    "symmetric-only unlock is disabled."
+                )
+            env_pq = os.getenv("PQ_PRIVATE_KEY")
+            if env_pq:
+                priv = PQPrivateKey.parse(env_pq)
+            else:
+                account_id = f"db:{self.db_path.stem}:pq"
+                priv = KeyManager.get_pq_keypair(username=account_id, storage_dir=self.data_dir)
+                if priv is None:
+                    priv, _ = generate_pq_keypair(pq_scheme)
+                    KeyManager.save_pq_keypair(priv, username=account_id, storage_dir=self.data_dir)
+            dek, active_sid = EnvelopeKeyring.initialize_or_unlock_pq(conn, priv, slot_id=slot_id)
+            self._pq_private_key = priv
+            self._active_slot_id = active_sid
+            self._pq_scheme = priv.scheme
+            self.pq_enabled = True
+            self.envelope_enabled = True
+            self._set_raw_key(dek)
+            return
 
         if passphrase is not None:
             slot_rows = EnvelopeKeyring.get_all_slot_rows(conn) if has_slots else []
@@ -303,13 +363,14 @@ class EncryptedSQLite:
             for row in ordered_slots:
                 salt = row["kdf_salt"]
                 algo = row["kdf_algo"]
-                if salt and algo and algo != "RAW":
+                if salt and algo in ("ARGON2ID", "PBKDF2") and not is_pq_wrapped(row["wrapped_dek"]):
                     try:
                         cand_kek, _ = derive_key_from_passphrase(passphrase, salt=bytes(salt), algorithm=algo)
                         dek = unwrap_dek(row["wrapped_dek"], cand_kek, row["slot_id"])
                         self._kek = cand_kek
                         self._active_slot_id = row["slot_id"]
                         self._set_raw_key(dek)
+                        self._sync_pq_status(conn)
                         return
                     except Exception:
                         continue
@@ -331,6 +392,7 @@ class EncryptedSQLite:
                 self._set_raw_key(dek)
             else:
                 self._set_raw_key(kek)
+            self._sync_pq_status(conn)
             return
 
         kek = self._normalize_key(key) if key is not None else self._load_or_create_key()
@@ -340,17 +402,43 @@ class EncryptedSQLite:
             self._set_raw_key(dek)
         else:
             self._set_raw_key(kek)
+        self._sync_pq_status(conn)
+
+    def _sync_pq_status(self, conn: sqlite3.Connection):
+        """Synchronize pq_enabled and _pq_scheme flags from vault_key_slots."""
+        if not self.envelope_enabled:
+            self.pq_enabled = False
+            self._pq_scheme = None
+            return
+        pq_rows = [r for r in EnvelopeKeyring.get_all_slot_rows(conn) if is_pq_wrapped(r["wrapped_dek"])]
+        self.pq_enabled = len(pq_rows) > 0
+        self._pq_scheme = pq_rows[0]["kdf_algo"] if pq_rows else None
 
     def _reload_envelope_after_restore(self):
         """Re-unlock DEK from restored database slots if envelope encryption is active."""
         conn = self.get_connection()
-        if EnvelopeKeyring.has_slots(conn) and hasattr(self, "_kek"):
-            try:
-                dek = EnvelopeKeyring.initialize_or_unlock(conn, kek=self._kek, slot_id=self._active_slot_id)
-                self._set_raw_key(dek)
-                self.envelope_enabled = True
-            except Exception:
-                pass
+        if EnvelopeKeyring.has_slots(conn):
+            if self._pq_private_key is not None:
+                try:
+                    dek, active_sid = EnvelopeKeyring.initialize_or_unlock_pq(
+                        conn, self._pq_private_key, slot_id=self._active_slot_id
+                    )
+                    self._active_slot_id = active_sid
+                    self._set_raw_key(dek)
+                    self.envelope_enabled = True
+                    self.pq_enabled = True
+                    self._pq_scheme = self._pq_private_key.scheme
+                    return
+                except Exception:
+                    pass
+            if hasattr(self, "_kek"):
+                try:
+                    dek = EnvelopeKeyring.initialize_or_unlock(conn, kek=self._kek, slot_id=self._active_slot_id)
+                    self._set_raw_key(dek)
+                    self.envelope_enabled = True
+                    self._sync_pq_status(conn)
+                except Exception:
+                    pass
 
     @staticmethod
     def _normalize_key(raw_key: str | bytes) -> bytes:
@@ -548,6 +636,11 @@ class EncryptedSQLite:
     def decrypt_and_unpack(self, encrypted_blob: bytes, associated_data: bytes | None = None) -> Any:
         if len(encrypted_blob) < 5:
             raise ValueError("Encrypted payload too short.")
+
+        if self.pq_strict and not (
+            encrypted_blob.startswith(_PREFIX_GCM) or encrypted_blob.startswith(_PREFIX_CHACHA)
+        ):
+            raise ValueError("Refusing to decrypt non-256-bit / legacy Fernet payload in pq_strict mode.")
 
         if encrypted_blob.startswith(_PREFIX_GCM):
             body = encrypted_blob[5:]
@@ -969,20 +1062,182 @@ class EncryptedSQLite:
         """List configured KEK unlock slots (metadata only)."""
         return EnvelopeKeyring.list_slots(self.get_connection())
 
-    def rotate_key(self, new_key: str | bytes, strict: bool = True, deep_rekey: bool = False) -> RotationReport:
+    @staticmethod
+    def _is_pq_key_input(key_obj: Any) -> bool:
+        if isinstance(key_obj, (PQPublicKey, PQPrivateKey)):
+            return True
+        if isinstance(key_obj, str):
+            return key_obj.strip().startswith(("PQPUB1:", "PQPRIV1:", "PQPRIVENC1:"))
+        if isinstance(key_obj, (bytes, bytearray)):
+            return bytes(key_obj).startswith((b"PQP1", b"PQS1", b"PQPUB1:", b"PQPRIV1:"))
+        return False
+
+    @staticmethod
+    def _resolve_pq_public_and_private(
+        key_obj: Any,
+        explicit_private: Any = None,
+    ) -> tuple[PQPublicKey, PQPrivateKey | None]:
+        priv: PQPrivateKey | None = None
+        if explicit_private is not None:
+            priv = PQPrivateKey.parse(explicit_private)
+        if isinstance(key_obj, PQPrivateKey) or (
+            isinstance(key_obj, str) and key_obj.strip().startswith(("PQPRIV1:", "PQPRIVENC1:"))
+        ) or (
+            isinstance(key_obj, (bytes, bytearray)) and bytes(key_obj).startswith((b"PQS1", b"PQPRIV1:"))
+        ):
+            parsed_priv = PQPrivateKey.parse(key_obj)
+            return parsed_priv.public_key(), priv or parsed_priv
+        return PQPublicKey.parse(key_obj), priv
+
+    def add_pq_slot(self, slot_id: str, pq_public_key: PQPublicKey | str | bytes) -> dict[str, Any]:
+        """Wrap the active DEK under an additional post-quantum public key slot."""
+        if not self.envelope_enabled:
+            raise RuntimeError("PQ slots require envelope_encryption=True.")
+        pub = PQPublicKey.parse(pq_public_key)
+        scheme = EnvelopeKeyring.add_pq_slot(self.get_connection(), self._raw_key, slot_id, pub)
+        self.pq_enabled = True
+        if self._pq_scheme is None:
+            self._pq_scheme = scheme
+        return {
+            "status": "ok",
+            "slot_id": slot_id.strip(),
+            "scheme": scheme,
+            "fingerprint": pub.fingerprint(),
+        }
+
+    def rotate_pq_kek(
+        self,
+        new_pq_public_key: Any,
+        slot_id: str | None = None,
+        new_pq_private_key: Any = None,
+    ) -> RotationReport:
+        """O(1) instant PQ KEK rotation: re-wrap the 32-byte DEK under a new PQ public key."""
+        if not self.envelope_enabled:
+            raise RuntimeError("rotate_pq_kek() requires envelope_encryption=True.")
+        target_slot = slot_id or self._active_slot_id
+        pub, maybe_priv = self._resolve_pq_public_and_private(new_pq_public_key, new_pq_private_key)
+        conn = self.get_connection()
+        scheme = EnvelopeKeyring.rotate_kek_pq(conn, self._raw_key, pub, slot_id=target_slot)
+        self.pq_enabled = True
+        if target_slot == self._active_slot_id:
+            self._pq_scheme = scheme
+            if maybe_priv is not None:
+                self._pq_private_key = maybe_priv
+        return RotationReport(
+            status="ok",
+            mode="pq_kek_envelope_o1",
+            rotated_count=0,
+            failed_count=0,
+            failed_keys=[],
+            message=f"O(1) PQ KEK rotation completed for slot '{target_slot}' ({scheme}).",
+        )
+
+    def migrate_to_pq(
+        self,
+        pq_public_key: Any,
+        slot_id: str = EnvelopeKeyring.PRIMARY_SLOT,
+        remove_legacy_slots: bool = False,
+        deep_rekey: bool = False,
+        new_pq_private_key: Any = None,
+    ) -> RotationReport:
+        """
+        Migrate an existing database (legacy symmetric, Fernet, or classical KEK/DEK)
+        to post-quantum hybrid KEM envelope encryption (`DEKWPQ1:`).
+        """
+        pub, maybe_priv = self._resolve_pq_public_and_private(pq_public_key, new_pq_private_key)
+        conn = self.get_connection()
+        rows = conn.execute("SELECT key, value, version, expires_at, updated_at FROM kv_store").fetchall()
+        has_legacy_rows = any(
+            not (bytes(r["value"]).startswith(_PREFIX_GCM) or bytes(r["value"]).startswith(_PREFIX_CHACHA))
+            for r in rows
+        )
+        if self.algorithm == "AES-128-FERNET":
+            self.algorithm = "AES-256-GCM"
+
+        reencrypted = bool(deep_rekey or has_legacy_rows)
+        reencrypted_count = 0
+        if reencrypted:
+            old_raw = self._raw_key
+            decoded_rows = []
+            for r in rows:
+                s_key = r["key"]
+                pk = self._decrypt_key(s_key, custom_raw_key=old_raw)
+                data = self.decrypt_and_unpack(r["value"], associated_data=pk.encode("utf-8"))
+                decoded_rows.append((s_key, pk, data, r["version"], r["expires_at"], r["updated_at"]))
+
+            if deep_rekey:
+                new_dek = AESGCM.generate_key(bit_length=256)
+                self._set_raw_key(new_dek)
+
+            with conn:
+                for old_s_key, pk, data, ver, exp, ts in decoded_rows:
+                    new_s_key = self._to_storage_key(pk)
+                    new_blob = self.pack_and_encrypt(data, associated_data=pk.encode("utf-8"))
+                    if new_s_key != old_s_key:
+                        conn.execute("DELETE FROM blind_indexes WHERE key = ?", (old_s_key,))
+                        conn.execute("DELETE FROM kv_store WHERE key = ?", (old_s_key,))
+                        conn.execute(
+                            "INSERT OR REPLACE INTO kv_store (key, value, version, expires_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            (new_s_key, new_blob, ver, exp, ts),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE kv_store SET value = ?, version = ?, expires_at = ?, updated_at = ? WHERE key = ?",
+                            (new_blob, ver, exp, ts, new_s_key),
+                        )
+                    self._update_blind_indexes(conn, new_s_key, data)
+            reencrypted_count = len(decoded_rows)
+            self.rebuild_bloom_filter()
+
+        scheme = EnvelopeKeyring.rotate_kek_pq(conn, self._raw_key, pub, slot_id=slot_id)
+        if remove_legacy_slots:
+            EnvelopeKeyring.remove_non_pq_slots(conn)
+        elif deep_rekey and self.envelope_enabled and hasattr(self, "_kek") and self._active_slot_id != slot_id:
+            EnvelopeKeyring.rotate_kek(conn, self._raw_key, self._kek, slot_id=self._active_slot_id, kdf_algo="RAW")
+
+        self.envelope_enabled = True
+        self.pq_enabled = True
+        self._pq_scheme = scheme
+        if maybe_priv is not None:
+            self._pq_private_key = maybe_priv
+            self._active_slot_id = slot_id
+
+        return RotationReport(
+            status="ok",
+            mode="pq_migration_deep" if reencrypted else "pq_migration_o1",
+            rotated_count=reencrypted_count,
+            failed_count=0,
+            failed_keys=[],
+            message=(
+                f"Migrated vault to post-quantum slot '{slot_id}' ({scheme}); "
+                f"re-encrypted {reencrypted_count} record(s)."
+            ),
+        )
+
+    def rotate_key(self, new_key: str | bytes | Any, strict: bool = True, deep_rekey: bool = False) -> RotationReport:
         """
         Rotate the vault key.
-        - By default when envelope encryption is active, performs O(1) KEK re-wrapping (`mode="kek_envelope_o1"`).
+        - By default when envelope encryption is active, performs O(1) KEK re-wrapping (`mode="kek_envelope_o1"` or `"pq_kek_envelope_o1"`).
         - With `deep_rekey=True` (or when envelope encryption is disabled), re-encrypts every row under a fresh DEK.
         """
-        if self.envelope_enabled and not deep_rekey:
+        is_pq_new = self._is_pq_key_input(new_key)
+        if is_pq_new and self.envelope_enabled and not deep_rekey:
+            return self.rotate_pq_kek(new_key, slot_id=self._active_slot_id)
+
+        if not is_pq_new and self.envelope_enabled and not deep_rekey:
             return self.rotate_kek(new_key, slot_id=self._active_slot_id)
 
         conn = self.get_connection()
         rows = conn.execute("SELECT key, value, version, expires_at, updated_at FROM kv_store").fetchall()
         old_raw = self._raw_key
-        new_kek = self._normalize_key(new_key)
-        new_dek = AESGCM.generate_key(bit_length=256) if self.envelope_enabled else new_kek
+        if is_pq_new:
+            pq_pub, pq_priv = self._resolve_pq_public_and_private(new_key)
+            new_dek = AESGCM.generate_key(bit_length=256)
+            new_kek = None
+        else:
+            pq_pub, pq_priv = None, None
+            new_kek = self._normalize_key(new_key)
+            new_dek = AESGCM.generate_key(bit_length=256) if self.envelope_enabled else new_kek
 
         decoded_rows = []
         failed_keys = []
@@ -998,7 +1253,8 @@ class EncryptedSQLite:
                     raise RuntimeError(f"Key rotation aborted on '{s_key}': {e}") from e
 
         self._set_raw_key(new_dek)
-        self._kek = new_kek
+        if new_kek is not None:
+            self._kek = new_kek
         with conn:
             for old_s_key, pk, data, ver, exp, ts in decoded_rows:
                 new_s_key = self._to_storage_key(pk)
@@ -1017,7 +1273,14 @@ class EncryptedSQLite:
                     )
                 self._update_blind_indexes(conn, new_s_key, data)
 
-        if self.envelope_enabled:
+        if is_pq_new and pq_pub is not None:
+            scheme = EnvelopeKeyring.rotate_kek_pq(conn, new_dek, pq_pub, slot_id=self._active_slot_id)
+            self.envelope_enabled = True
+            self.pq_enabled = True
+            self._pq_scheme = scheme
+            if pq_priv is not None:
+                self._pq_private_key = pq_priv
+        elif self.envelope_enabled and new_kek is not None:
             EnvelopeKeyring.rotate_kek(conn, new_dek, new_kek, slot_id=self._active_slot_id, kdf_algo="RAW")
 
         self.rebuild_bloom_filter()
@@ -1099,6 +1362,9 @@ class EncryptedSQLite:
                 writes=self._writes,
                 hit_ratio_percent=round(ratio, 2),
                 stored_documents=self.count(),
+                pq_enabled=self.pq_enabled,
+                pq_scheme=self._pq_scheme,
+                pq_strict=self.pq_strict,
             )
 
     # Async convenience wrappers

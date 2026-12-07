@@ -26,6 +26,7 @@ _SUBMODULES = (
     "masking",
     "metrics",
     "models",
+    "pqc",
     "secure_json",
     "serializers",
     "transaction",

@@ -54,6 +54,7 @@ try:
     from src.masking import mask_pii
     from src.integrity import verify_database_integrity
     from src.cloud_sync import cloud_sync
+    from src.pqc import DEFAULT_PQ_SCHEME, SUPPORTED_PQ_SCHEMES, generate_pq_keypair
 except ImportError:
     from .database import (
         DB_PATH,
@@ -73,10 +74,24 @@ except ImportError:
     from .masking import mask_pii
     from .integrity import verify_database_integrity
     from .cloud_sync import cloud_sync
+    from .pqc import DEFAULT_PQ_SCHEME, SUPPORTED_PQ_SCHEMES, generate_pq_keypair
 
 
 def cmd_keygen(args):
-    """Generate a new Fernet encryption key."""
+    """Generate a new Fernet or post-quantum hybrid KEM keypair."""
+    if getattr(args, "pq", False):
+        scheme = getattr(args, "scheme", DEFAULT_PQ_SCHEME) or DEFAULT_PQ_SCHEME
+        priv, pub = generate_pq_keypair(scheme)
+        print("\n" + "=" * 60)
+        print(f" [KEY] NEW POST-QUANTUM KEYPAIR GENERATED ({pub.scheme})")
+        print("=" * 60)
+        print(f" Fingerprint: {pub.fingerprint()}")
+        print(f"\nPQ_PRIVATE_KEY={priv.to_string()}")
+        print(f"PQ_PUBLIC_KEY={pub.to_string()}\n")
+        print("Keep PQ_PRIVATE_KEY secret (for unlocking/restoring). Share PQ_PUBLIC_KEY for encrypt-only backups/slots.")
+        print("=" * 60 + "\n")
+        return
+
     key = Fernet.generate_key().decode()
     print("\n" + "=" * 60)
     print(" [KEY] NEW ENCRYPTION KEY GENERATED")
@@ -469,7 +484,14 @@ def main():
     p_reap.add_argument("--interval", "-i", type=float, default=60.0, help="Purge interval in seconds (default: 60.0)")
 
     # keygen
-    subparsers.add_parser("keygen", help="Generate a new cryptographic AES-256 Fernet key")
+    p_keygen = subparsers.add_parser("keygen", help="Generate a new symmetric or post-quantum key/keypair")
+    p_keygen.add_argument("--pq", action="store_true", help="Generate a post-quantum hybrid KEM keypair")
+    p_keygen.add_argument(
+        "--scheme",
+        default=DEFAULT_PQ_SCHEME,
+        choices=list(SUPPORTED_PQ_SCHEMES.keys()),
+        help=f"Post-quantum KEM scheme (default: {DEFAULT_PQ_SCHEME})",
+    )
 
     # stats
     p_stats = subparsers.add_parser("stats", help="Display storage, telemetry, and L1 cache hit metrics")

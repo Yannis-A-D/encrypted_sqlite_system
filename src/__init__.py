@@ -5,7 +5,24 @@ A high-performance, AES-256-GCM / ChaCha20-Poly1305 / Fernet encrypted, thread-s
 
 from .engine import EncryptedSQLite
 from .collection import Collection
-from .envelope import EnvelopeKeyring, wrap_dek, unwrap_dek
+from .envelope import (
+    EnvelopeKeyring,
+    wrap_dek,
+    unwrap_dek,
+    wrap_dek_pq,
+    unwrap_dek_pq,
+    is_pq_wrapped,
+)
+from .pqc import (
+    PQPublicKey,
+    PQPrivateKey,
+    DEFAULT_PQ_SCHEME,
+    SUPPORTED_PQ_SCHEMES,
+    generate_pq_keypair,
+    encapsulate,
+    decapsulate,
+    is_pq_supported,
+)
 from .models import IntegrityReport, RotationReport, EngineStats
 from .database import (
     init_db,
@@ -66,7 +83,12 @@ from .integrity import verify_database_integrity, compute_record_checksum
 from .adapters import BaseL1Adapter, MemoryL1Adapter, CompressedMemoryL1Adapter, RedisL1Adapter
 from .write_behind import WriteBehindEngine
 from .bloom_filter import BloomFilter
-from .cloud_sync import CloudSyncEngine, cloud_sync
+from .cloud_sync import (
+    CloudSyncEngine,
+    cloud_sync,
+    encrypt_snapshot_file_pq,
+    decrypt_snapshot_file_pq,
+)
 from .events import events, EventDispatcher, ChangeEvent
 from .metrics import metrics, MetricsCollector, start_metrics_server
 from .transaction import Transaction, AsyncTransaction, transaction, async_transaction
@@ -79,6 +101,17 @@ __all__ = [
     "EnvelopeKeyring",
     "wrap_dek",
     "unwrap_dek",
+    "wrap_dek_pq",
+    "unwrap_dek_pq",
+    "is_pq_wrapped",
+    "PQPublicKey",
+    "PQPrivateKey",
+    "DEFAULT_PQ_SCHEME",
+    "SUPPORTED_PQ_SCHEMES",
+    "generate_pq_keypair",
+    "encapsulate",
+    "decapsulate",
+    "is_pq_supported",
     "IntegrityReport",
     "RotationReport",
     "EngineStats",
@@ -149,6 +182,8 @@ __all__ = [
     "BloomFilter",
     "CloudSyncEngine",
     "cloud_sync",
+    "encrypt_snapshot_file_pq",
+    "decrypt_snapshot_file_pq",
     "events",
     "EventDispatcher",
     "ChangeEvent",

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "encrypted-sqlite-system"
 version = "2.0.0"
-description = "High-performance, AES-256-GCM / ChaCha20-Poly1305 / Fernet encrypted SQLite document store and Two-Tier (L1/L2) caching engine for Python."
+description = "High-performance, AES-256-GCM / ChaCha20-Poly1305 / Fernet encrypted SQLite document store and Two-Tier (L1/L2) caching engine with post-quantum hybrid ML-KEM envelope encryption for Python."
 readme = "README.md"
 authors = [
     { name = "Yannis-A-D" }
@@ -24,7 +24,11 @@ keywords = [
     "json-database",
     "nosql",
     "wal-mode",
-    "cryptography"
+    "cryptography",
+    "post-quantum",
+    "ml-kem",
+    "fips-203",
+    "pqc"
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -40,7 +44,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules"
 ]
 dependencies = [
-    "cryptography>=42.0.0",
+    "cryptography>=48.0.0",
     "zstandard>=0.22.0",
     "rich>=13.0.0"
 ]
